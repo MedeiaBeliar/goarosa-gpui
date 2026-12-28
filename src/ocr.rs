@@ -36,6 +36,38 @@ pub fn stream(
         Ok(())
     })
 }
+#[derive(Debug)]
+pub struct NoLabels;
+impl std::fmt::Display for NoLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "반복 확인된 후원 문구가 없습니다.")
+    }
+}
+impl std::error::Error for NoLabels {}
+fn label_pattern() -> regex::Regex {
+    // Windows Korean OCR can read 캐시로 as 개시로 and a grouping comma as a dot.
+    // Accept the latter spelling only within a donation sentence.
+    regex::Regex::new(r"^([가-힣a-zA-Z0-9_]{1,25})님(?:이|께서|가)?([0-9]{1,3}(?:[,.，][0-9]{3})+|[0-9]{3})(?:캐시|캐쉬|원|개시로후원)").unwrap()
+}
+#[test]
+fn banner_variants() {
+    let re = label_pattern();
+    for s in [
+        "테스트님이4,600캐시",
+        "테스트님이4.600개시로후원해주셨습니다",
+        "테스트님이100원",
+    ] {
+        assert!(re.is_match(s))
+    }
+    for s in [
+        "님이4,600캐시",
+        "테스트님이44600캐시",
+        "테스트님이4.60개시로후원",
+        "테스트님이4,600개시",
+    ] {
+        assert!(!re.is_match(s))
+    }
+}
 fn analyze(
     id: &str,
     stop: &AtomicBool,
@@ -44,13 +76,10 @@ fn analyze(
 ) -> Result<Value> {
     let engine = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("ko"))?)
         .context("Windows 한국어 OCR 언어 팩을 설치하세요.")?;
-    let pattern = regex::Regex::new(
-        r"^([가-힣a-zA-Z0-9_]{1,25})님(?:이|께서|가)?(\d{1,3}(?:[,，]\d{3})+|\d{3})(?:캐시|캐쉬|원)",
-    )?;
+    let pattern = label_pattern();
     let mut groups = BTreeMap::<String, Vec<u32>>::new();
-    let mut last = String::new();
-    let mut start = 0;
-    let mut count = 0;
+    let mut last_seen = BTreeMap::<String, u32>::new();
+    let mut recent = std::collections::VecDeque::<(u32, String)>::new();
     decode(&mut |rgb, sec| {
         if stop.load(Ordering::Relaxed) {
             bail!("수집을 중지했습니다.")
@@ -59,7 +88,6 @@ fn analyze(
             progress(sec, groups.len());
         }
         let Some(pixels) = strip(&rgb) else {
-            last.clear();
             return Ok(());
         };
         let buf = CryptographicBuffer::CreateFromByteArray(&pixels)?;
@@ -71,28 +99,25 @@ fn analyze(
             .to_string()
             .replace(char::is_whitespace, "");
         let Some(m) = pattern.captures(&s) else {
-            last.clear();
             return Ok(());
         };
-        let p = pair(&m[1], m[2].replace([',', '，'], "").parse()?);
-        if last != p {
-            start = sec;
-            last = p.clone();
-            count = 0
-        }
-        count += 1;
-        if count == 2 {
-            let times = groups.entry(p).or_default();
-            if times.last().is_none_or(|&old| start > old + 12) {
-                times.push(start)
+        let p = pair(&m[1], m[2].replace([',', '，', '.'], "").parse()?);
+        recent.retain(|(t, _)| sec.saturating_sub(*t) <= 12);
+        if let Some((first, _)) = recent.iter().find(|(_, v)| v == &p) {
+            let times = groups.entry(p.clone()).or_default();
+            if last_seen
+                .insert(p.clone(), sec)
+                .is_none_or(|old| *first > old + 12)
+            {
+                times.push(*first)
             }
         }
+        recent.push_back((sec, p));
         Ok(())
     })?;
-    ensure!(
-        !groups.is_empty(),
-        "반복 확인된 후원 문구가 없습니다. 720p 이상 방송을 선택하세요."
-    );
+    if groups.is_empty() {
+        return Err(NoLabels.into());
+    }
     seal(id, &groups)
 }
 fn strip(a: &[u8]) -> Option<Vec<u8>> {
@@ -120,10 +145,25 @@ fn strip(a: &[u8]) -> Option<Vec<u8>> {
     if !(180..=2200).contains(&best) {
         return None;
     }
+    // Keep the leading nickname on older, left-aligned banners.
+    let left = if (peak.saturating_sub(10)..=(peak + 10).min(283))
+        .flat_map(|y| (110..175).map(move |x| (y * 680 + x) * 3))
+        .filter(|&i| {
+            a[i + 2].saturating_sub(a[i]) > 65
+                && a[i + 1].saturating_sub(a[i]) > 36
+                && a[i + 1] > 112
+        })
+        .count()
+        > 36
+    {
+        110
+    } else {
+        175
+    };
     let mut p = vec![255; 800 * 80];
     for (i, v) in p.iter_mut().enumerate() {
         let y = (peak + i / 1600).saturating_sub(20).min(283);
-        *v = ((200 - a[(y * 680 + 175 + i % 800 / 2) * 3 + 1] as i32) * 2).clamp(0, 255) as u8;
+        *v = ((200 - a[(y * 680 + left + i % 800 / 2) * 3 + 1] as i32) * 2).clamp(0, 255) as u8;
     }
     Some(p)
 }

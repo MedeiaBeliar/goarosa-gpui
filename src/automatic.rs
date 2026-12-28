@@ -136,7 +136,7 @@ fn collect(
         ensure!(!lost, "배정 갱신 실패로 중단했습니다.");
         data
     });
-    if result.is_err() {
+    if result.as_ref().is_err_and(|e| !e.is::<ocr::NoLabels>()) {
         tree.cancel();
     }
     let status = child.wait()?;
@@ -150,6 +150,9 @@ fn collect(
     {
         bail!("YouTube 720p 영상 스트림을 읽지 못했습니다.")
     }
+    if !status.success() && result.as_ref().is_err_and(|e| e.is::<ocr::NoLabels>()) {
+        bail!("불완전한 영상으로 전송하지 않았습니다.")
+    }
     let value = result?;
     ensure!(status.success(), "불완전한 영상으로 전송하지 않았습니다.");
     Ok(value)
@@ -157,32 +160,64 @@ fn collect(
 pub fn run(tx: Sender<Event>, stop: Arc<AtomicBool>, gpu: bool) -> Result<Event> {
     let paths = tools::prepare(&stop)?;
     let mut done = 0;
+    let mut skipped = std::collections::BTreeSet::new();
+    let mut consecutive = 0;
     while !stop.load(Ordering::Relaxed) {
-        let Some(job) = Lease::claim()? else {
-            return Ok(Event::Finish(format!(
-                "배정할 방송이 없습니다. · {done}개 완료"
-            )));
+        // Hold previous empty assignments only while asking for a different archive.
+        let mut deferred = Vec::new();
+        let job = loop {
+            let Some(job) = Lease::claim()? else {
+                return Ok(Event::Finish(format!(
+                    "배정할 방송이 없습니다. · {done}개 완료 · 빈 결과 {}개 보류",
+                    skipped.len()
+                )));
+            };
+            if !skipped.contains(&job.id) {
+                break job;
+            }
+            if deferred.len() >= skipped.len() {
+                bail!("다른 방송을 배정받지 못했습니다.")
+            }
+            deferred.push(job);
         };
+        drop(deferred);
         let id = &job.id;
         let report = |msg| {
-            let _ = tx.send(Event::Progress(format!("{done}개 완료 · {id} · {msg}")));
+            let _ = tx.send(Event::Progress(format!(
+                "{done}개 완료 · {}개 보류 · {id} · {msg}",
+                skipped.len()
+            )));
         };
         report("스트리밍 연결 중".to_owned());
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let payload = collect(
+        let payload = match collect(
             id,
             &paths,
             gpu,
             &stop,
             |t, n| report(format!("{} · 문구 {n}그룹", clock(t))),
             || job.call("renew").map(|_| ()),
-        )?;
+        ) {
+            Err(e) if e.is::<ocr::NoLabels>() => {
+                skipped.insert(id.clone());
+                consecutive += 1;
+                if consecutive >= 3 || skipped.len() >= 8 {
+                    bail!(
+                        "반복 확인된 문구가 없어 자동 수집 중단 · {done}개 완료 · {}개 보류",
+                        skipped.len()
+                    )
+                }
+                continue;
+            }
+            other => other?,
+        };
         if stop.load(Ordering::Relaxed) {
             break;
         }
         send(&payload)?;
+        consecutive = 0;
         drop(job);
         done += 1;
     }
