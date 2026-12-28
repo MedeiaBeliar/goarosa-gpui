@@ -43,6 +43,11 @@ struct Panel {
     limit: u32,
     shared: bool,
 }
+fn cancelled() -> anyhow::Result<Event> {
+    Ok(Event::Finish("취소했습니다.".into()))
+}
+// A native modal pumps Windows messages. Never run it on the GPUI update thread:
+// the periodic event receiver would re-enter AsyncApp with an outstanding borrow.
 fn confirm(msg: &str) -> bool {
     rfd::MessageDialog::new()
         .set_title("과로사 영도 수집기")
@@ -121,6 +126,7 @@ impl Panel {
         panel.reload();
         panel
     }
+    // Dialogs, file pickers and I/O all run on a dedicated worker.
     fn work(
         &mut self,
         label: &str,
@@ -192,15 +198,20 @@ impl Panel {
                     self.reload();
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("CSV", &["csv"])
-                    .pick_file()
-                {
-                    let data = self.data.clone();
-                    self.work("과로사1 영상 후원 대조 중…", move |_, stop| {
-                        Ok(Event::Rows(read_csv(&p, &data, &stop)?))
-                    })
-                }
+                let data = self.data.clone();
+                self.work("CSV 파일을 선택하세요.", move |tx, stop| {
+                    let Some(p) = rfd::FileDialog::new()
+                        .add_filter("CSV", &["csv"])
+                        .pick_file()
+                    else {
+                        return cancelled();
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return cancelled();
+                    }
+                    let _ = tx.send(Event::Progress("과로사1 영상 후원 대조 중…".into()));
+                    Ok(Event::Rows(read_csv(&p, &data, &stop)?))
+                });
             }
             "prev" | "next" => {
                 let (i, len) = if self.shared {
@@ -231,19 +242,21 @@ impl Panel {
                 let Some((day, id)) = self.archives.get(self.archive).cloned() else {
                     return;
                 };
-                let Some(file) = rfd::FileDialog::new()
-                    .add_filter("H.264 MP4", &["mp4", "m4v"])
-                    .pick_file()
-                else {
-                    return;
-                };
-                if !confirm(&format!("{day} · {id} 방송이 처음부터 포함된 영상인가요?"))
-                {
-                    return;
-                }
                 let gpu = self.gpu;
-                self.index = None;
-                self.work("후원 문구 읽는 중…", move |tx, stop| {
+                self.work("영상을 선택하세요.", move |tx, stop| {
+                    let Some(file) = rfd::FileDialog::new()
+                        .add_filter("H.264 MP4", &["mp4", "m4v"])
+                        .pick_file()
+                    else {
+                        return cancelled();
+                    };
+                    if stop.load(Ordering::Relaxed)
+                        || !confirm(&format!("{day} · {id} 방송이 처음부터 포함된 영상인가요?"))
+                        || stop.load(Ordering::Relaxed)
+                    {
+                        return cancelled();
+                    }
+                    let _ = tx.send(Event::Progress("후원 문구 읽는 중…".into()));
                     let payload = ocr::scan(&file, &id, gpu, &stop, |sec, n| {
                         let _ = tx.send(Event::Progress(format!(
                             "분석 위치 {} · 문구 {n}그룹",
@@ -254,14 +267,12 @@ impl Panel {
                 });
             }
             "auto" => {
+                let gpu = self.gpu;
+                self.work("자동 수집 시작 여부를 확인하세요.",move |tx,stop|{
                 if !confirm(
                     "미수집 방송을 순서대로 스트리밍하고 암호화된 문구 시점을 자동으로 제보할까요? 영상은 저장하지 않습니다. 방송당 수 GB의 통신량이 발생할 수 있습니다. 처음에는 GitHub에서 yt-dlp와 Deno를 받아 검증합니다. 중지하면 다음 방송을 받지 않습니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다.",
-                ) {
-                    return;
-                }
-                self.index = None;
-                let gpu = self.gpu;
-                self.work("스트리밍 도구 준비 중…", move |tx, stop| {
+                ) || stop.load(Ordering::Relaxed){return cancelled()}
+                    let _=tx.send(Event::Progress("스트리밍 도구 준비 중…".into()));
                     automatic::run(tx, stop, gpu)
                 });
             }
@@ -269,14 +280,14 @@ impl Panel {
                 let Some(body) = self.index.clone() else {
                     return;
                 };
-                if confirm(
+                self.work("공유 여부를 확인하세요.",move |tx,stop|{
+                if !confirm(
                     "방송 ID와 암호화된 문구 시점을 관리자 검토용으로 보낼까요? 닉네임·금액을 추측하면 시점을 확인할 수 있습니다.",
-                ) {
-                    self.work("보내는 중…", move |_, _| {
-                        send(&body)?;
-                        Ok(Event::Finish("관리자 검토용으로 접수됐습니다.".into()))
-                    });
-                }
+                ) || stop.load(Ordering::Relaxed){return cancelled()}
+                    let _=tx.send(Event::Progress("보내는 중…".into()));
+                    send(&body)?;
+                    Ok(Event::Finish("관리자 검토용으로 접수됐습니다.".into()))
+                });
             }
             "site" => cx.open_url(BASE),
             "archive" => {
@@ -304,15 +315,17 @@ impl Panel {
                             h.id, h.sec
                         )),
                         "report" => {
-                            if !confirm(&format!(
+                            let msg = format!(
                                 "{} 방송 {}를 직접 확인하셨나요? 날짜·방송 ID·원본 ID·재생 위치만 전송합니다.",
                                 h.date,
                                 clock(h.sec)
-                            )) {
-                                return;
-                            }
+                            );
                             let body = json!({"date":h.date,"source":h.source,"archive":h.id,"seconds":h.sec});
-                            self.work("제보 중…", move |_, _| {
+                            self.work("제보 여부를 확인하세요.", move |tx, stop| {
+                                if !confirm(&msg) || stop.load(Ordering::Relaxed) {
+                                    return cancelled();
+                                }
+                                let _ = tx.send(Event::Progress("제보 중…".into()));
                                 send(&body)?;
                                 Ok(Event::Finish("시각 제보가 접수됐습니다.".into()))
                             });
