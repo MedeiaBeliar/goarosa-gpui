@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod automatic;
 mod cpu;
 mod dash;
 mod model;
 mod ocr;
+mod tools;
 use gpui::{
     App, Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px,
     rgb, size,
@@ -251,6 +253,18 @@ impl Panel {
                     Ok(Event::Ready(payload))
                 });
             }
+            "auto" => {
+                if !confirm(
+                    "미수집 방송을 순서대로 스트리밍하고 암호화된 문구 시점을 자동으로 제보할까요? 영상은 저장하지 않습니다. 방송당 수 GB의 통신량이 발생할 수 있습니다. 처음에는 GitHub에서 yt-dlp와 Deno를 받아 검증합니다. 중지하면 다음 방송을 받지 않습니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다.",
+                ) {
+                    return;
+                }
+                self.index = None;
+                let gpu = self.gpu;
+                self.work("스트리밍 도구 준비 중…", move |tx, stop| {
+                    automatic::run(tx, stop, gpu)
+                });
+            }
             "share" => {
                 let Some(body) = self.index.clone() else {
                     return;
@@ -344,9 +358,9 @@ impl Render for Panel {
             .bg(rgb(0xffffff))
             .p_5();
         if self.shared {
-            card=card.child("공개 방송에서 후원 문구 읽기").child(div().text_sm().child("권한이 있는 H.264 MP4 파일의 문구 영역만 3초마다 확인합니다."))
+            card=card.child("공개 방송에서 후원 문구 읽기").child(row().child(btn("auto","자동 수집 시작",true)).child(div().text_sm().child("미수집 방송 자동 배정 · YouTube 720p · 결과 자동 공유")))
  .child(row().child(btn("prev","이전",false)).child(self.archives.get(self.archive).map(|(d,id)|format!("{d}   ·   {id}")).unwrap_or_default()).child(btn("next","다음",false)).child(btn("choose","방송 링크 붙여넣기",false)))
- .child(row().child(btn("archive","방송 열기",false)).child(btn("file","영상 선택",true)).child(btn("share","결과 공유",false)))
+ .child(row().child(btn("archive","방송 열기",false)).child(btn("file","로컬 영상 선택",false)).child(btn("share","결과 공유",false)))
  .child(div().text_sm().child("공유 시 방송 ID와 암호화된 문구 시점을 전송합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."));
         } else {
             card=card.child(row().child(btn("csv","후원 CSV 선택",true)).child(btn("clear","내역 지우기",false)))
@@ -442,7 +456,7 @@ impl Render for Panel {
 }
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(760.), px(540.)), cx);
+        let bounds = Bounds::centered(None, size(px(830.), px(615.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

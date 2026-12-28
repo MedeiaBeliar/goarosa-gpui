@@ -35,11 +35,11 @@ pub fn parse_clock(text: &str) -> Option<u32> {
         _ => None,
     }
 }
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     ureq::builder()
         .redirects(0)
         .timeout(Duration::from_secs(20))
-        .user_agent("GoarosaCollector/1.0 (Windows)")
+        .user_agent("GoarosaCollector/1.1 (Windows)")
         .build()
 }
 pub fn get(path: &str) -> Result<Value> {

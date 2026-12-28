@@ -22,6 +22,26 @@ pub fn scan(
     stop: &AtomicBool,
     progress: impl Fn(u32, usize),
 ) -> Result<Value> {
+    analyze(id, stop, progress, |cb| frames(path, gpu, cb))
+}
+pub fn stream(
+    input: impl Read,
+    id: &str,
+    gpu: bool,
+    stop: &AtomicBool,
+    progress: impl Fn(u32, usize),
+) -> Result<Value> {
+    analyze(id, stop, progress, |cb| {
+        dash::stream(input, 3, gpu, |frame, t| cb(dash::rgb(frame), t))?;
+        Ok(())
+    })
+}
+fn analyze(
+    id: &str,
+    stop: &AtomicBool,
+    progress: impl Fn(u32, usize),
+    decode: impl FnOnce(&mut dyn FnMut(Vec<u8>, u32) -> Result<()>) -> Result<()>,
+) -> Result<Value> {
     let engine = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("ko"))?)
         .context("Windows 한국어 OCR 언어 팩을 설치하세요.")?;
     let pattern = regex::Regex::new(
@@ -31,7 +51,7 @@ pub fn scan(
     let mut last = String::new();
     let mut start = 0;
     let mut count = 0;
-    frames(path, gpu, |rgb, sec| {
+    decode(&mut |rgb, sec| {
         if stop.load(Ordering::Relaxed) {
             bail!("수집을 중지했습니다.")
         }
