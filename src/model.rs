@@ -133,6 +133,7 @@ pub struct Hit {
     pub id: String,
     pub sec: u32,
     pub why: &'static str,
+    pub banner: Option<u32>,
 }
 pub fn archives(data: &Value) -> Vec<(String, String)> {
     let mut list = vec![];
@@ -151,6 +152,28 @@ pub fn archives(data: &Value) -> Vec<(String, String)> {
     }
     list
 }
+// Keep stored banner timestamps unchanged. Apply the lead-in only to playback.
+fn add_banner(hits: &mut BTreeMap<u32, (&'static str, Option<u32>)>, sec: u32) {
+    let start = (sec + 2).min(86399);
+    if !hits
+        .range(sec..=start)
+        .any(|(_, (_, banner))| banner.is_none())
+    {
+        hits.entry(start).or_insert(("문구 일치", Some(sec)));
+    }
+}
+
+#[test]
+fn banner_playback() {
+    let mut hits = BTreeMap::from([(100, ("공개 기록", None))]);
+    for t in [98, 99, 100, 4872, 4872, 86399] {
+        add_banner(&mut hits, t);
+    }
+    assert_eq!(hits[&100], ("공개 기록", None));
+    assert_eq!(hits[&4874].1, Some(4872));
+    assert_eq!(hits.keys().copied().collect::<Vec<_>>(), [100, 4874, 86399]);
+}
+
 pub fn read_csv(path: &Path, data: &Value, stop: &AtomicBool) -> Result<Vec<Hit>> {
     ensure!(
         path.metadata()?.len() <= 16777216,
@@ -215,7 +238,7 @@ pub fn read_csv(path: &Path, data: &Value, stop: &AtomicBool) -> Result<Vec<Hit>
             for event in data["events"].as_array().into_iter().flatten() {
                 if event["date"] == day && event["source"] == src && event["archive"] == id {
                     if let Some(sec) = event["seconds"].as_f64() {
-                        hits.insert(sec as u32, "공개 기록");
+                        hits.insert(sec as u32, ("공개 기록", None));
                     }
                 }
             }
@@ -239,16 +262,16 @@ pub fn read_csv(path: &Path, data: &Value, stop: &AtomicBool) -> Result<Vec<Hit>
                 });
                 if let Some(ts) = times {
                     for &sec in ts.iter() {
-                        hits.insert(sec, "문구 일치");
+                        add_banner(&mut hits, sec);
                     }
                 } else {
                     status = "문구 대조 실패"
                 }
             }
             if hits.is_empty() {
-                hits.insert(0, status);
+                hits.insert(0, (status, None));
             }
-            for (sec, why) in hits {
+            for (sec, (why, banner)) in hits {
                 out.push(Hit {
                     date: day.into(),
                     time: t.into(),
@@ -256,6 +279,7 @@ pub fn read_csv(path: &Path, data: &Value, stop: &AtomicBool) -> Result<Vec<Hit>
                     id: id.into(),
                     sec,
                     why,
+                    banner,
                 });
             }
             ensure!(out.len() <= 50000, "CSV를 나누어 주세요.");

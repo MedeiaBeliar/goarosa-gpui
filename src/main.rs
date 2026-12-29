@@ -327,6 +327,16 @@ impl Panel {
                                 self.info = "시:분:초 형식으로 복사해 주세요.".into()
                             }
                         }
+                        "ocr2" | "ocr3" | "ocr7" => {
+                            if let Some(start) = h.banner {
+                                let delay = match key {
+                                    "ocr2" => 2,
+                                    "ocr3" => 3,
+                                    _ => 7,
+                                };
+                                h.sec = (start + delay).min(86399);
+                            }
+                        }
                         "back" => h.sec = h.sec.saturating_sub(1),
                         "forward" => h.sec = (h.sec + 1).min(86399),
                         "play" => cx.open_url(&format!(
@@ -456,6 +466,15 @@ impl Render for Panel {
                         h.id,
                         clock(h.sec)
                     ))
+                    .when_some(h.banner, |card, start| {
+                        card.child(
+                            row()
+                                .child(format!("문구 감지 {}", clock(start)))
+                                .child(btn("ocr2", "+2초", h.sec == start + 2))
+                                .child(btn("ocr3", "+3초", h.sec == start + 3))
+                                .child(btn("ocr7", "+7초", h.sec == start + 7)),
+                        )
+                    })
                     .child(
                         row()
                             .child(btn("back", "−1초", false))
