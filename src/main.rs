@@ -5,6 +5,7 @@ mod dash;
 mod model;
 mod ocr;
 mod tools;
+mod update;
 use gpui::{
     App, Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px,
     rgb, size,
@@ -20,6 +21,7 @@ use std::{
     time::Duration,
 };
 enum Event {
+    Updated(String),
     Catalog(Value),
     Rows(Vec<Hit>),
     Ready(Value),
@@ -32,6 +34,7 @@ struct Panel {
     busy: bool,
     stop: Arc<AtomicBool>,
     info: String,
+    version: String,
     data: Arc<Value>,
     archives: Vec<(String, String)>,
     archive: usize,
@@ -59,6 +62,7 @@ fn confirm(msg: &str) -> bool {
 impl Panel {
     fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = mpsc::channel();
+        update::start(tx.clone());
         let cpu = cpu::Budget::new().ok().filter(|b| b.set(40).is_ok());
         let mut panel = Self {
             tx,
@@ -68,6 +72,7 @@ impl Panel {
             busy: false,
             stop: Arc::default(),
             info: String::new(),
+            version: format!("v{}", env!("CARGO_PKG_VERSION")),
             data: Arc::new(Value::Null),
             archives: vec![],
             archive: 0,
@@ -79,12 +84,15 @@ impl Panel {
         };
         cx.spawn(async move |this, cx| {
             loop {
-                gpui::Timer::after(Duration::from_millis(180)).await;
+                gpui::Timer::after(Duration::from_millis(100)).await;
                 if this
                     .update(cx, |s, cx| {
                         while let Ok(event) = s.rx.try_recv() {
-                            s.busy = false;
+                            if !matches!(event, Event::Updated(_)) {
+                                s.busy = matches!(event, Event::Progress(_));
+                            }
                             match event {
+                                Event::Updated(v) => s.version = format!("다음 실행 시 v{v}"),
                                 Event::Catalog(v) => {
                                     s.archives = archives(&v);
                                     s.data = Arc::new(v);
@@ -108,10 +116,7 @@ impl Panel {
                                     s.index = Some(index);
                                 }
                                 Event::Finish(status) => s.info = status,
-                                Event::Progress(status) => {
-                                    s.info = status;
-                                    s.busy = true;
-                                }
+                                Event::Progress(status) => s.info = status,
                             }
                             cx.notify();
                         }
@@ -430,6 +435,7 @@ impl Render for Panel {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("과로사 영도 수집기"),
                     )
+                    .child(div().text_sm().child(self.version.clone()))
                     .child(btn("site", "영도 파인더 ↗", false)),
             )
             .child(

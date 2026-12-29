@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-fn hash(b: &[u8]) -> String {
+pub(crate) fn hash(b: &[u8]) -> String {
     digest(&SHA256, b)
         .as_ref()
         .iter()

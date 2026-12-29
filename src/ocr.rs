@@ -84,9 +84,7 @@ fn analyze(
         if stop.load(Ordering::Relaxed) {
             bail!("수집을 중지했습니다.")
         }
-        if sec % 12 == 0 {
-            progress(sec, groups.len());
-        }
+        progress(sec, groups.len());
         let tracking = sec.saturating_sub(alert.last) <= 6 && alert.matches(&rgb);
         if tracking {
             alert.last = sec;
