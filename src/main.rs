@@ -8,7 +8,7 @@ mod tools;
 mod update;
 use gpui::{
     App, Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    rgb, size,
+    relative, rgb, size,
 };
 use model::*;
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ use std::{
 };
 enum Event {
     Updated(String),
+    Lane(usize, String, f32),
     Catalog(Value),
     Rows(Vec<Hit>),
     Ready(Value),
@@ -45,6 +46,8 @@ struct Panel {
     cpu: Option<cpu::Budget>,
     limit: u32,
     shared: bool,
+    parallel: usize,
+    lanes: [(String, f32); 4],
 }
 fn cancelled() -> anyhow::Result<Event> {
     Ok(Event::Finish("취소했습니다.".into()))
@@ -81,6 +84,8 @@ impl Panel {
             index: None,
             gpu: false,
             shared: false,
+            parallel: 1,
+            lanes: Default::default(),
         };
         cx.spawn(async move |this, cx| {
             loop {
@@ -89,7 +94,7 @@ impl Panel {
                     .update(cx, |s, cx| {
                         while let Ok(event) = s.rx.try_recv() {
                             if !matches!(event, Event::Updated(_)) {
-                                s.busy = matches!(event, Event::Progress(_));
+                                s.busy = matches!(event, Event::Progress(_) | Event::Lane(..));
                             }
                             match event {
                                 Event::Updated(v) => s.version = format!("다음 실행 시 v{v}"),
@@ -115,7 +120,11 @@ impl Panel {
                                     );
                                     s.index = Some(index);
                                 }
-                                Event::Finish(status) => s.info = status,
+                                Event::Lane(i, text, ratio) => s.lanes[i] = (text, ratio),
+                                Event::Finish(status) => {
+                                    s.lanes = Default::default();
+                                    s.info = status;
+                                }
                                 Event::Progress(status) => s.info = status,
                             }
                             cx.notify();
@@ -271,14 +280,19 @@ impl Panel {
                     Ok(Event::Ready(payload))
                 });
             }
+            "one" => self.parallel = 1,
+            "two" => self.parallel = 2,
+            "three" => self.parallel = 3,
+            "four" => self.parallel = 4,
             "auto" => {
+                let parallel = self.parallel;
                 let gpu = self.gpu;
                 self.work("자동 수집 시작 여부를 확인하세요.",move |tx,stop|{
                 if !confirm(
-                    "미수집 방송을 순서대로 스트리밍하고 암호화된 문구 시점을 자동으로 제보할까요? 영상은 저장하지 않습니다. 방송당 수 GB의 통신량이 발생할 수 있습니다. 처음에는 GitHub에서 yt-dlp와 Deno를 받아 검증합니다. 중지하면 다음 방송을 받지 않습니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다.",
+                    &format!("최대 {parallel}편씩 미수집 방송을 스트리밍하고 암호화된 문구 시점을 자동으로 제보할까요? 영상은 저장하지 않습니다. 방송당 수 GB의 통신량이 발생할 수 있습니다. 처음에는 GitHub에서 yt-dlp와 Deno를 받아 검증합니다. 중지하면 분석 중인 모든 방송의 배정을 반환합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."),
                 ) || stop.load(Ordering::Relaxed){return cancelled()}
                     let _=tx.send(Event::Progress("스트리밍 도구 준비 중…".into()));
-                    automatic::run(tx, stop, gpu)
+                    automatic::run(tx, stop, gpu, parallel)
                 });
             }
             "share" => {
@@ -376,10 +390,48 @@ impl Render for Panel {
             .bg(rgb(0xffffff))
             .p_5();
         if self.shared {
-            card=card.child("공개 방송에서 후원 문구 읽기").child(row().child(btn("auto","자동 수집 시작",true)).child(div().text_sm().child("미수집 방송 자동 배정 · YouTube 720p · 결과 자동 공유")))
- .child(row().child(btn("prev","이전",false)).child(self.archives.get(self.archive).map(|(d,id)|format!("{d}   ·   {id}")).unwrap_or_default()).child(btn("next","다음",false)).child(btn("choose","방송 링크 붙여넣기",false)))
- .child(row().child(btn("archive","방송 열기",false)).child(btn("file","로컬 영상 선택",false)).child(btn("share","결과 공유",false)))
- .child(div().text_sm().child("공유 시 방송 ID와 암호화된 문구 시점을 전송합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."));
+            card = card.child(
+                row()
+                    .child("동시 수집")
+                    .child(btn("one", "1편", self.parallel == 1))
+                    .child(btn("two", "2편", self.parallel == 2))
+                    .child(btn("three", "3편", self.parallel == 3))
+                    .child(btn("four", "4편", self.parallel == 4))
+                    .child(btn("auto", "자동 수집 시작", true)),
+            );
+            if self.lanes.iter().any(|(line, _)| !line.is_empty()) {
+                for (i, (line, fraction)) in self.lanes.iter().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().child(format!("{}   ·   {}", i + 1, line)))
+                            .child(
+                                div()
+                                    .h(px(5.))
+                                    .w_full()
+                                    .rounded_md()
+                                    .bg(rgb(0xe9effa))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(*fraction))
+                                            .rounded_md()
+                                            .bg(rgb(0x2458ca)),
+                                    ),
+                            ),
+                    );
+                }
+            } else {
+                card=card.child(div().text_sm().child("YouTube 720p · 완료 후 다음 방송 자동 배정 · 동시 수집 수에 따라 통신량과 메모리 사용량이 늘어납니다."))
+                .child(row().child(btn("prev","이전",false)).child(self.archives.get(self.archive).map(|(d,id)|format!("{d}   ·   {id}")).unwrap_or_default()).child(btn("next","다음",false)).child(btn("choose","방송 링크 붙여넣기",false)))
+                .child(row().child(btn("archive","방송 열기",false)).child(btn("file","로컬 영상 선택",false)).child(btn("share","결과 공유",false)))
+                .child(div().text_sm().child("공유 시 방송 ID와 암호화된 문구 시점을 전송합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."));
+            }
         } else {
             card=card.child(row().child(btn("csv","후원 CSV 선택",true)).child(btn("clear","내역 지우기",false)))
  .child(div().text_sm().child("투네이션 내정보 → 후원내역 → CSV 다운로드 · CSV 원본과 닉네임은 전송하지 않습니다."));
@@ -475,7 +527,7 @@ impl Render for Panel {
 }
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(830.), px(615.)), cx);
+        let bounds = Bounds::centered(None, size(px(830.), px(650.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -52,7 +52,7 @@ fn collect(
     paths: &(PathBuf, PathBuf),
     gpu: bool,
     stop: &AtomicBool,
-    notify: impl Fn(u32, usize) + Send,
+    notify: impl Fn(u32, usize, u32) + Send,
     renew: impl Fn() -> Result<()>,
 ) -> Result<Value> {
     ensure!(valid(id));
@@ -98,10 +98,11 @@ fn collect(
     let input = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let limited = thread::spawn(move || {
-        BufReader::new(err)
-            .lines()
-            .map_while(Result::ok)
-            .any(|l| l.contains("429") || l.contains("Too Many Requests"))
+        BufReader::new(err).lines().map_while(Result::ok).any(|l| {
+            l.contains("HTTP Error 429")
+                || l.contains("HTTP 429")
+                || l.contains("Too Many Requests")
+        })
     });
     let result = thread::scope(|scope| -> Result<Value> {
         let handle = scope.spawn(move || {
@@ -157,71 +158,159 @@ fn collect(
     ensure!(status.success(), "불완전한 영상으로 전송하지 않았습니다.");
     Ok(value)
 }
-pub fn run(tx: Sender<Event>, stop: Arc<AtomicBool>, gpu: bool) -> Result<Event> {
-    let paths = tools::prepare(&stop)?;
-    let mut done = 0;
-    let mut skipped = std::collections::BTreeSet::new();
-    let mut consecutive = 0;
-    while !stop.load(Ordering::Relaxed) {
-        // Hold previous empty assignments only while asking for a different archive.
-        let mut deferred = Vec::new();
-        let job = loop {
-            let Some(job) = Lease::claim()? else {
-                return Ok(Event::Finish(format!(
-                    "배정할 방송이 없습니다. · {done}개 완료 · 빈 결과 {}개 보류",
-                    skipped.len()
-                )));
-            };
-            if !skipped.contains(&job.id) {
-                break job;
-            }
-            if deferred.len() >= skipped.len() {
-                bail!("다른 방송을 배정받지 못했습니다.")
-            }
-            deferred.push(job);
-        };
-        drop(deferred);
-        let id = &job.id;
-        let report = |msg| {
-            let _ = tx.send(Event::Progress(format!(
-                "{done}개 완료 · {}개 보류 · {id} · {msg}",
-                skipped.len()
-            )));
-        };
-        report("스트리밍 연결 중".to_owned());
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let payload = match collect(
-            id,
-            &paths,
-            gpu,
-            &stop,
-            |t, n| report(format!("{} · 문구 {n}그룹", clock(t))),
-            || job.call("renew").map(|_| ()),
-        ) {
-            Err(e) if e.is::<ocr::NoLabels>() => {
-                skipped.insert(id.clone());
-                consecutive += 1;
-                if consecutive >= 3 || skipped.len() >= 8 {
-                    bail!(
-                        "반복 확인된 문구가 없어 자동 수집 중단 · {done}개 완료 · {}개 보류",
-                        skipped.len()
-                    )
-                }
-                continue;
-            }
-            other => other?,
-        };
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        send(&payload)?;
-        consecutive = 0;
-        drop(job);
-        done += 1;
+#[derive(Default)]
+struct Summary {
+    done: usize,
+    skipped: std::collections::BTreeSet<String>,
+    consecutive: usize,
+}
+impl Summary {
+    fn text(&self) -> String {
+        format!("{}개 완료 · {}개 보류", self.done, self.skipped.len())
     }
-    Ok(Event::Finish(format!("중지 · {done}개 완료")))
+}
+fn claim_next(
+    summary: &std::sync::Mutex<Summary>,
+    stop: &AtomicBool,
+    halt: &AtomicBool,
+) -> Result<Option<Lease>> {
+    let mut deferred = Vec::new();
+    while !stop.load(Ordering::Relaxed) && !halt.load(Ordering::Relaxed) {
+        let Some(job) = Lease::claim()? else {
+            return Ok(None);
+        };
+        let state = summary.lock().unwrap();
+        if !state.skipped.contains(&job.id) {
+            return Ok(Some(job));
+        }
+        ensure!(
+            deferred.len() < state.skipped.len(),
+            "다른 방송을 배정받지 못했습니다."
+        );
+        deferred.push(job);
+    }
+    Ok(None)
+}
+pub fn run(tx: Sender<Event>, stop: Arc<AtomicBool>, gpu: bool, parallel: usize) -> Result<Event> {
+    run_with(tx, stop, gpu, parallel, &send)
+}
+fn run_with(
+    tx: Sender<Event>,
+    stop: Arc<AtomicBool>,
+    gpu: bool,
+    parallel: usize,
+    submit: &(impl Fn(&Value) -> Result<()> + Sync),
+) -> Result<Event> {
+    ensure!((1..=4).contains(&parallel));
+    let paths = tools::prepare(&stop)?;
+    let _ = tx.send(Event::Progress("0개 완료 · 0개 보류".into()));
+    let summary = std::sync::Mutex::new(Summary::default());
+    let claims = std::sync::Mutex::new(());
+    let halt = AtomicBool::new(false);
+    let lane = |slot: usize| -> Result<()> {
+        for _ in 0..slot * 40 {
+            if stop.load(Ordering::Relaxed) || halt.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        loop {
+            let job = {
+                let _guard = claims.lock().unwrap();
+                let Some(job) = claim_next(&summary, &stop, &halt)? else {
+                    break;
+                };
+                job
+            };
+            if stop.load(Ordering::Relaxed) || halt.load(Ordering::Relaxed) {
+                break;
+            }
+            let id = &job.id;
+            let report = |msg: String, fraction: f32| {
+                let _ = tx.send(Event::Lane(slot, format!("{id}   ·   {msg}"), fraction));
+            };
+            report("연결 중".into(), 0.);
+            let out = collect(
+                id,
+                &paths,
+                gpu,
+                &stop,
+                |t, n, total| {
+                    let f = (t as f32 / total.max(1) as f32).min(1.);
+                    report(
+                        format!(
+                            "{} / {}   ·   {:.1}%   ·   문구 {n}그룹",
+                            clock(t),
+                            clock(total),
+                            100. * f
+                        ),
+                        f,
+                    )
+                },
+                || job.call("renew").map(|_| ()),
+            );
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let text = match out {
+                Err(e) if e.is::<ocr::NoLabels>() => {
+                    let mut s = summary.lock().unwrap();
+                    s.skipped.insert(id.clone());
+                    s.consecutive += 1;
+                    ensure!(
+                        s.consecutive < 3 && s.skipped.len() < 8,
+                        "반복 확인된 문구가 없어 새 배정을 중지했습니다."
+                    );
+                    s.text()
+                }
+                other => {
+                    let payload = other?;
+                    report("전송 중".into(), 1.);
+                    submit(&payload)?;
+                    let mut s = summary.lock().unwrap();
+                    s.done += 1;
+                    s.consecutive = 0;
+                    s.text()
+                }
+            };
+            let _ = tx.send(Event::Progress(text));
+            report("다음 방송 확인 중".into(), 1.);
+            drop(job);
+        }
+        Ok(())
+    };
+    let errors = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for slot in 0..parallel {
+            let (lane, halt, tx) = (&lane, &halt, &tx);
+            handles.push(scope.spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lane(slot)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("분석 오류")));
+                if let Err(e) = &result {
+                    halt.store(true, Ordering::Relaxed);
+                    let _ = tx.send(Event::Lane(slot, format!("새 배정 중단 · {e}"), 0.));
+                } else {
+                    let _ = tx.send(Event::Lane(slot, String::new(), 0.));
+                }
+                result
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().err())
+            .collect::<Vec<_>>()
+    });
+    let status = if stop.load(Ordering::Relaxed) {
+        "중지".to_owned()
+    } else if let Some(e) = errors.first() {
+        e.to_string()
+    } else {
+        "배정할 방송이 없습니다.".to_owned()
+    };
+    Ok(Event::Finish(format!(
+        "{status} · {}",
+        summary.lock().unwrap().text()
+    )))
 }
 
 #[test]
@@ -241,7 +330,8 @@ fn live_preview() {
         &paths,
         true,
         &stop,
-        |t, _| {
+        |t, _, total| {
+            assert!(total >= t);
             at.store(t, Ordering::Relaxed);
             if t >= 24 {
                 stop.store(true, Ordering::Relaxed)
@@ -251,4 +341,56 @@ fn live_preview() {
     );
     println!("preview {}s {:?}", at.load(Ordering::Relaxed), result.err());
     assert!(at.load(Ordering::Relaxed) >= 24);
+}
+
+#[test]
+#[ignore = "Briefly leases four live archives and cancels without submitting"]
+fn parallel_preview() {
+    let budget = cpu::Budget::new().unwrap();
+    budget.set(50).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let worker =
+        thread::spawn(move || run_with(tx, cancel, true, 4, &|_| bail!("preview cannot submit")));
+    let mut ids: [String; 4] = Default::default();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(110) {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Event::Lane(i, text, f)) if f > 0. && f < 1. => {
+                if ids[i].is_empty() {
+                    println!("{i} {text}");
+                    ids[i] = text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                if ids.iter().all(|s| !s.is_empty()) {
+                    break;
+                }
+            }
+            Ok(Event::Lane(_, text, _)) if !text.is_empty() => println!("{text}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => {}
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let Event::Finish(msg) = worker.join().unwrap().unwrap() else {
+        panic!()
+    };
+    println!("{msg}");
+    assert!(ids.iter().all(|s| valid(s)));
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        4
+    );
+}
+
+#[test]
+fn parallel_bounds() {
+    for n in [0, 5] {
+        let (tx, _) = mpsc::channel();
+        assert!(run(tx, Arc::default(), false, n).is_err());
+    }
 }

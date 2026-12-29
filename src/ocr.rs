@@ -29,12 +29,21 @@ pub fn stream(
     id: &str,
     gpu: bool,
     stop: &AtomicBool,
-    progress: impl Fn(u32, usize),
+    progress: impl Fn(u32, usize, u32),
 ) -> Result<Value> {
-    analyze(id, stop, progress, |cb| {
-        dash::stream(input, 3, gpu, |frame, t| cb(dash::rgb(frame), t))?;
-        Ok(())
-    })
+    let duration = std::cell::Cell::new(0);
+    analyze(
+        id,
+        stop,
+        |sec, n| progress(sec, n, duration.get()),
+        |cb| {
+            dash::stream(input, 3, gpu, |frame, t, total| {
+                duration.set(total);
+                cb(dash::rgb(frame), t)
+            })?;
+            Ok(())
+        },
+    )
 }
 #[derive(Debug)]
 pub struct NoLabels;
@@ -344,7 +353,7 @@ pub fn frames(
     f.read_exact(&mut header)?;
     f.rewind()?;
     if header.windows(4).any(|w| w == b"sidx") && header.windows(4).any(|w| w == b"mvex") {
-        dash::stream(f, 3, gpu, |frame, t| cb(dash::rgb(frame), t))?;
+        dash::stream(f, 3, gpu, |frame, t, _| cb(dash::rgb(frame), t))?;
         return Ok(());
     }
     let mut mp = mp4::Mp4Reader::read_header(f, len).context("MP4를 열 수 없습니다.")?;

@@ -115,7 +115,7 @@ pub fn stream(
     mut input: impl Read,
     step: u32,
     gpu: bool,
-    mut emit: impl FnMut(&Frame, u32) -> Result<()>,
+    mut emit: impl FnMut(&Frame, u32, u32) -> Result<()>,
 ) -> Result<usize> {
     let mut config = Vec::new();
     let index = loop {
@@ -145,13 +145,19 @@ pub fn stream(
     let pos = 12 + if index[0] == 0 { 8 } else { 16 };
     let count = num(&index, pos + 2, 2)?;
     ensure!(count > 0);
+    let duration = (0..count)
+        .try_fold(0u64, |acc, i| -> Result<u64> {
+            Ok(acc + num(&index, pos + 8 + 12 * i, 4)? as u64)
+        })?
+        .div_ceil(scale as u64);
+    ensure!((1..=86400).contains(&duration));
     let mut pts = 0usize;
     let mut next = 0u32;
     let mut decoder = Video::new(gpu)?;
     let mut times = std::collections::VecDeque::new();
     let mut show = |frame: &Frame, time: f64| -> Result<()> {
         if time >= next as f64 {
-            emit(frame, next)?;
+            emit(frame, next, duration as u32)?;
             next += step;
         }
         Ok(())
