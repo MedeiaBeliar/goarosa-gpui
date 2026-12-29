@@ -4,6 +4,7 @@ mod cpu;
 mod dash;
 mod model;
 mod ocr;
+mod player;
 mod tools;
 mod update;
 use gpui::{
@@ -289,7 +290,7 @@ impl Panel {
                 let gpu = self.gpu;
                 self.work("자동 수집 시작 여부를 확인하세요.",move |tx,stop|{
                 if !confirm(
-                    &format!("최대 {parallel}편씩 미수집 방송을 스트리밍하고 암호화된 문구 시점을 자동으로 제보할까요? 영상은 저장하지 않습니다. 방송당 수 GB의 통신량이 발생할 수 있습니다. 처음에는 GitHub에서 yt-dlp와 Deno를 받아 검증합니다. 중지하면 분석 중인 모든 방송의 배정을 반환합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."),
+                    &format!("최대 {parallel}편씩 미수집 방송을 스트리밍하고 암호화된 문구 시점과 영도 화면 전환 시각을 자동으로 제보할까요? 영상은 저장하지 않습니다. 방송당 수 GB의 통신량이 발생할 수 있습니다. 처음에는 GitHub에서 yt-dlp와 Deno를 받아 검증합니다. 중지하면 분석 중인 모든 방송의 배정을 반환합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."),
                 ) || stop.load(Ordering::Relaxed){return cancelled()}
                     let _=tx.send(Event::Progress("스트리밍 도구 준비 중…".into()));
                     automatic::run(tx, stop, gpu, parallel)
@@ -301,7 +302,7 @@ impl Panel {
                 };
                 self.work("공유 여부를 확인하세요.",move |tx,stop|{
                 if !confirm(
-                    "방송 ID와 암호화된 문구 시점을 관리자 검토용으로 보낼까요? 닉네임·금액을 추측하면 시점을 확인할 수 있습니다.",
+                    "방송 ID, 암호화된 문구 시점과 영도 화면 전환 시각을 관리자 검토용으로 보낼까요? 닉네임·금액을 추측하면 시점을 확인할 수 있습니다.",
                 ) || stop.load(Ordering::Relaxed){return cancelled()}
                     let _=tx.send(Event::Progress("보내는 중…".into()));
                     send(&body)?;
@@ -325,16 +326,6 @@ impl Panel {
                                 h.sec = t
                             } else {
                                 self.info = "시:분:초 형식으로 복사해 주세요.".into()
-                            }
-                        }
-                        "ocr2" | "ocr3" | "ocr7" => {
-                            if let Some(start) = h.banner {
-                                let delay = match key {
-                                    "ocr2" => 2,
-                                    "ocr3" => 3,
-                                    _ => 7,
-                                };
-                                h.sec = (start + delay).min(86399);
                             }
                         }
                         "back" => h.sec = h.sec.saturating_sub(1),
@@ -440,7 +431,7 @@ impl Render for Panel {
                 card=card.child(div().text_sm().child("YouTube 720p · 완료 후 다음 방송 자동 배정 · 동시 수집 수에 따라 통신량과 메모리 사용량이 늘어납니다."))
                 .child(row().child(btn("prev","이전",false)).child(self.archives.get(self.archive).map(|(d,id)|format!("{d}   ·   {id}")).unwrap_or_default()).child(btn("next","다음",false)).child(btn("choose","방송 링크 붙여넣기",false)))
                 .child(row().child(btn("archive","방송 열기",false)).child(btn("file","로컬 영상 선택",false)).child(btn("share","결과 공유",false)))
-                .child(div().text_sm().child("공유 시 방송 ID와 암호화된 문구 시점을 전송합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."));
+                .child(div().text_sm().child("공유 시 방송 ID, 암호화된 문구 시점과 화면 전환 시각을 전송합니다. 닉네임과 금액을 아는 사람은 시점을 확인할 수 있습니다."));
             }
         } else {
             card=card.child(row().child(btn("csv","후원 CSV 선택",true)).child(btn("clear","내역 지우기",false)))
@@ -467,13 +458,7 @@ impl Render for Panel {
                         clock(h.sec)
                     ))
                     .when_some(h.banner, |card, start| {
-                        card.child(
-                            row()
-                                .child(format!("문구 감지 {}", clock(start)))
-                                .child(btn("ocr2", "+2초", h.sec == start + 2))
-                                .child(btn("ocr3", "+3초", h.sec == start + 3))
-                                .child(btn("ocr7", "+7초", h.sec == start + 7)),
-                        )
+                        card.child(div().text_sm().child(format!("문구 감지 {}", clock(start))))
                     })
                     .child(
                         row()
@@ -576,7 +561,7 @@ fn verify_local() {
     let mut frames = [vec![], vec![]];
     for gpu in [false, true] {
         let t = std::time::Instant::now();
-        ocr::frames(&path, gpu, |frame, time| {
+        ocr::frames(&path, gpu, &mut Vec::new(), |frame, time| {
             frames[gpu as usize].push((time, frame));
             Ok(())
         })

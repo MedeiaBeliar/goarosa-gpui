@@ -113,7 +113,6 @@ fn atom(input: &mut impl Read) -> Result<([u8; 4], Vec<u8>)> {
 }
 pub fn stream(
     mut input: impl Read,
-    step: u32,
     gpu: bool,
     mut emit: impl FnMut(&Frame, u32, u32) -> Result<()>,
 ) -> Result<usize> {
@@ -139,7 +138,7 @@ pub fn stream(
             _ => (),
         }
     };
-    ensure!(!config.is_empty() && step > 0);
+    ensure!(!config.is_empty());
     let scale = num(&index, 8, 4)?;
     ensure!(scale > 0);
     let pos = 12 + if index[0] == 0 { 8 } else { 16 };
@@ -156,9 +155,9 @@ pub fn stream(
     let mut decoder = Video::new(gpu)?;
     let mut times = std::collections::VecDeque::new();
     let mut show = |frame: &Frame, time: f64| -> Result<()> {
-        if time >= next as f64 {
+        if time * 10. >= next as f64 {
             emit(frame, next, duration as u32)?;
-            next += step;
+            next += 1;
         }
         Ok(())
     };
@@ -201,7 +200,7 @@ pub fn stream(
         show(frame, times.pop_front().context("timestamp")?)
     })?;
     ensure!(times.is_empty(), "missing decoded frames");
-    Ok((next / step) as usize)
+    Ok(next as usize)
 }
 pub fn rgb(f: &Frame) -> Vec<u8> {
     let (w, h) = (f.w, f.h);

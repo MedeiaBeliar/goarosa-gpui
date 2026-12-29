@@ -22,7 +22,10 @@ pub fn scan(
     stop: &AtomicBool,
     progress: impl Fn(u32, usize),
 ) -> Result<Value> {
-    analyze(id, stop, progress, |cb| frames(path, gpu, cb))
+    let mut samples = Vec::new();
+    let mut value = analyze(id, stop, progress, |cb| frames(path, gpu, &mut samples, cb))?;
+    value["index"]["starts"] = serde_json::json!(crate::player::starts(&samples));
+    Ok(value)
 }
 pub fn stream(
     input: impl Read,
@@ -32,18 +35,34 @@ pub fn stream(
     progress: impl Fn(u32, usize, u32),
 ) -> Result<Value> {
     let duration = std::cell::Cell::new(0);
-    analyze(
+    let mut samples = Vec::new();
+    let mut value = analyze(
         id,
         stop,
         |sec, n| progress(sec, n, duration.get()),
         |cb| {
-            dash::stream(input, 3, gpu, |frame, t, total| {
+            dash::stream(input, gpu, |frame, t, total| {
                 duration.set(total);
-                cb(dash::rgb(frame), t)
+                observe(frame, t, &mut samples, cb)
             })?;
             Ok(())
         },
-    )
+    )?;
+    value["index"]["starts"] = serde_json::json!(crate::player::starts(&samples));
+    Ok(value)
+}
+fn observe(
+    f: &dash::Frame,
+    t: u32,
+    samples: &mut Vec<[u8; 40]>,
+    cb: &mut dyn FnMut(Vec<u8>, u32) -> Result<()>,
+) -> Result<()> {
+    ensure!(t < 864000);
+    samples.push(crate::player::features(f.y, f.w, f.h, f.sy));
+    if t % 30 == 0 {
+        cb(dash::rgb(f), t / 10)?;
+    }
+    Ok(())
 }
 #[derive(Debug)]
 pub struct NoLabels;
@@ -345,6 +364,7 @@ impl Line {
 pub fn frames(
     path: &Path,
     gpu: bool,
+    samples: &mut Vec<[u8; 40]>,
     mut cb: impl FnMut(Vec<u8>, u32) -> Result<()>,
 ) -> Result<()> {
     let mut f = BufReader::new(std::fs::File::open(path)?);
@@ -353,7 +373,7 @@ pub fn frames(
     f.read_exact(&mut header)?;
     f.rewind()?;
     if header.windows(4).any(|w| w == b"sidx") && header.windows(4).any(|w| w == b"mvex") {
-        dash::stream(f, 3, gpu, |frame, t, _| cb(dash::rgb(frame), t))?;
+        dash::stream(f, gpu, |frame, t, _| observe(frame, t, samples, &mut cb))?;
         return Ok(());
     }
     let mut mp = mp4::Mp4Reader::read_header(f, len).context("MP4를 열 수 없습니다.")?;
@@ -373,9 +393,9 @@ pub fn frames(
     let mut next = 0;
     let mut times = std::collections::VecDeque::new();
     let mut emit = |f: &dash::Frame, t: u64| -> Result<()> {
-        if t >= next * scale {
-            cb(dash::rgb(f), next as u32)?;
-            next += 3;
+        if t.saturating_mul(10) >= next * scale {
+            observe(f, next as u32, samples, &mut cb)?;
+            next += 1;
         }
         Ok(())
     };

@@ -394,3 +394,35 @@ fn parallel_bounds() {
         assert!(run(tx, Arc::default(), false, n).is_err());
     }
 }
+
+#[test]
+#[ignore = "Full video-only stream. No claims, submissions or saved video."]
+fn verify_onsets() {
+    let stop = AtomicBool::new(false);
+    let paths = tools::prepare(&stop).unwrap();
+    let id = std::env::var("OCR_ARCHIVE").unwrap();
+    let value = collect(
+        &id,
+        &paths,
+        true,
+        &stop,
+        |sec, n, total| {
+            if sec % 600 == 0 {
+                println!("{sec}/{total} {n} groups");
+            }
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    let starts = value["index"]["starts"].as_array().unwrap();
+    println!(
+        "{} groups {} edges",
+        value["index"]["labels"].as_array().unwrap().len(),
+        starts.len()
+    );
+    assert!(!starts.is_empty());
+    assert!(starts.windows(2).all(|w| w[0].as_u64() < w[1].as_u64()));
+    if let Ok(path) = std::env::var("OCR_EDGES") {
+        std::fs::write(path, serde_json::to_vec(starts).unwrap()).unwrap();
+    }
+}

@@ -152,28 +152,40 @@ pub fn archives(data: &Value) -> Vec<(String, String)> {
     }
     list
 }
-// Keep stored banner timestamps unchanged. Apply the lead-in only to playback.
-fn add_banner(hits: &mut BTreeMap<u32, (&'static str, Option<u32>)>, sec: u32) {
-    let start = (sec + 2).min(86399);
+fn add_banner(hits: &mut BTreeMap<u32, (&'static str, Option<u32>)>, sec: u32, index: &Value) {
+    let t = sec as u64 * 10;
+    let mut near = index["starts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter(|&x| x < 864000 && x + 30 >= t && x <= t + 120);
+    let (start, why) = match (near.next(), near.next()) {
+        (Some(x), None) => ((x / 10) as u32, "화면 전환 추정"),
+        _ => (sec, "문구만 일치 · 시작 미확인"),
+    };
     if !hits
-        .range(sec..=start)
-        .any(|(_, (_, banner))| banner.is_none())
+        .range(sec.min(start)..=sec.max(start))
+        .any(|(_, (_, b))| b.is_none())
     {
-        hits.entry(start).or_insert(("문구 일치", Some(sec)));
+        hits.entry(start).or_insert((why, Some(sec)));
     }
 }
 
 #[test]
 fn banner_playback() {
     let mut hits = BTreeMap::from([(100, ("공개 기록", None))]);
-    for t in [98, 99, 100, 4872, 4872, 86399] {
-        add_banner(&mut hits, t);
-    }
+    add_banner(&mut hits, 98, &json!({"starts":[1001]}));
+    add_banner(&mut hits, 4872, &json!({"starts":[48797]}));
+    add_banner(&mut hits, 5000, &json!({"starts":[50010,50050]}));
+    add_banner(&mut hits, 6000, &json!({}));
     assert_eq!(hits[&100], ("공개 기록", None));
-    assert_eq!(hits[&4874].1, Some(4872));
-    assert_eq!(hits.keys().copied().collect::<Vec<_>>(), [100, 4874, 86399]);
+    assert_eq!(hits[&4879].1, Some(4872));
+    assert_eq!(
+        hits.keys().copied().collect::<Vec<_>>(),
+        [100, 4879, 5000, 6000]
+    );
 }
-
 pub fn read_csv(path: &Path, data: &Value, stop: &AtomicBool) -> Result<Vec<Hit>> {
     ensure!(
         path.metadata()?.len() <= 16777216,
@@ -260,9 +272,11 @@ pub fn read_csv(path: &Path, data: &Value, stop: &AtomicBool) -> Result<Vec<Hit>
                         .or_insert_with(|| get(&format!("feature/labels/{id}")).ok());
                     index.as_ref().and_then(|idx| unlock(id, idx, &key).ok())
                 });
-                if let Some(ts) = times {
+                if let Some(ts) = times
+                    && let Some(Some(index)) = indexes.get(id)
+                {
                     for &sec in ts.iter() {
-                        add_banner(&mut hits, sec);
+                        add_banner(&mut hits, sec, index);
                     }
                 } else {
                     status = "문구 대조 실패"
